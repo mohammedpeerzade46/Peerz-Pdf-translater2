@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF to English Translator</title>
+<style>
+  body{font-family:Arial,sans-serif;max-width:700px;margin:auto;padding:16px;background:#f5f7fa}
+  .box{background:#fff;padding:16px;border-radius:12px;box-shadow:0 1px 4px #0002}
+  label{display:block;margin:14px 0 6px;font-weight:bold}
+  input,select,button{width:100%;font-size:17px;padding:12px;box-sizing:border-box}
+  button{margin-top:16px;background:#1a73e8;color:#fff;border:0;border-radius:8px}
+  button:disabled{background:#999}
+  progress{width:100%;margin-top:14px}
+  canvas{width:100%;margin-top:12px;border:1px solid #ccc}
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>PDF to English Translator</h2>
+
+  <label>1. Choose PDF</label>
+  <input type="file" id="file" accept="application/pdf">
+
+  <label>2. Language of the PDF</label>
+  <select id="lang">
+    <option value="kan|kn">Kannada</option>
+    <option value="hin|hi">Hindi</option>
+    <option value="tam|ta">Tamil</option>
+    <option value="tel|te">Telugu</option>
+    <option value="mal|ml">Malayalam</option>
+    <option value="mar|mr">Marathi</option>
+    <option value="ben|bn">Bengali</option>
+    <option value="guj|gu">Gujarati</option>
+    <option value="urd|ur">Urdu</option>
+    <option value="fra|fr">French</option>
+    <option value="deu|de">German</option>
+    <option value="spa|es">Spanish</option>
+    <option value="ara|ar">Arabic</option>
+    <option value="chi_sim|zh-CN">Chinese</option>
+    <option value="jpn|ja">Japanese</option>
+  </select>
+
+  <label>3. Type of document</label>
+  <select id="mode">
+    <option value="para">Letters / books (better English)</option>
+    <option value="line">Forms / tables (better layout)</option>
+  </select>
+
+  <button id="go">Translate</button>
+  <progress id="bar" value="0" max="1"></progress>
+  <p id="status">Ready.</p>
+  <button id="save" disabled>Download English PDF</button>
+  <div id="preview"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+const $ = id => document.getElementById(id);
+let result = null, outName = "english.pdf";
+const SCALE = 2;          // OCR resolution
+const cache = new Map();  // repeated text is translated only once
+
+async function translate(text, from) {
+  if (cache.has(text)) return cache.get(text);
+  const url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" +
+    from + "&tl=en&dt=t&q=" + encodeURIComponent(text);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        const english = data[0].map(part => part[0]).join("");
+        cache.set(text, english);
+        return english;
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, attempt * 1500));
+  }
+  return null;
+}
+
+// Run many jobs, a few at a time
+async function pool(items, limit, job) {
+  let next = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (next < items.length) await job(items[next++]);
+  }));
+}
+
+// The built-in PDF font cannot draw every symbol
+function clean(text, font) {
+  return Array.from(text.replace(/₹/g, "Rs.").replace(/\s+/g, " ")).map(c => {
+    try { font.encodeText(c); return c; } catch (e) { return "?"; }
+  }).join("");
+}
+
+function wrap(text, font, size, width) {
+  const lines = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    const test = line ? line + " " + word : word;
+    if (font.widthOfTextAtSize(test, size) > width && line) {
+      lines.push(line);
+      line = word;
+    } else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+// Read one page: OCR, then translate all its parts together
+async function readPage(pdf, n, scheduler, from, mode) {
+  const page = await pdf.getPage(n);
+  const view = page.getViewport({ scale: SCALE });
+  const canvas = document.createElement("canvas");
+  canvas.width = view.width;
+  canvas.height = view.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  await page.render({ canvasContext: ctx, viewport: view }).promise;
+
+  const { data } = await scheduler.addJob("recognize", canvas, {}, { blocks: true });
+  const paragraphs = (data.blocks || []).flatMap(b => b.paragraphs);
+  const units = mode === "para" ? paragraphs
+    : paragraphs.flatMap(p => p.lines).map(l => ({ bbox: l.bbox, lines: [l] }));
+
+  const parts = [];
+  let failed = 0;
+  await pool(units, 5, async u => {
+    const text = u.lines.map(l => l.text.trim()).join(" ").trim();
+    if (!/\p{L}/u.test(text)) return;
+    const english = await translate(text, from);
+    if (english === null) { failed++; return; }
+    const b = u.bbox;
+    const bg = ctx.getImageData(Math.max(0, b.x0 - 4), Math.max(0, b.y0 - 4), 1, 1).data;
+    const lineHeight = u.lines.reduce((s, l) => s + l.bbox.y1 - l.bbox.y0, 0) / u.lines.length;
+    parts.push({ box: b, english, bg, lineHeight });
+  });
+  canvas.width = canvas.height = 0; // free tablet memory
+  return { view, parts, failed, rotate: page.rotate };
+}
+
+// Write English on top of the ORIGINAL page, so pictures and lines stay sharp
+function writePage(target, info, font) {
+  const { view, parts, rotate } = info;
+  const point = (x, y) => view.convertToPdfPoint(x, y);
+  for (const { box, english, bg, lineHeight } of parts) {
+    const [ax, ay] = point(box.x0 - 1, box.y0 - 1);
+    const [bx, by] = point(box.x1 + 1, box.y1 + 1);
+    target.drawRectangle({
+      x: Math.min(ax, bx), y: Math.min(ay, by),
+      width: Math.abs(bx - ax), height: Math.abs(by - ay),
+      color: PDFLib.rgb(bg[0] / 255, bg[1] / 255, bg[2] / 255)
+    });
+    const w = (box.x1 - box.x0) / SCALE, h = (box.y1 - box.y0) / SCALE;
+    const text = clean(english, font);
+    let size = Math.max(4, lineHeight / SCALE * 0.8), lines;
+    while (true) {
+      lines = wrap(text, font, size, w);
+      const fits = lines.length * size * 1.15 <= h + 2 &&
+        lines.every(l => font.widthOfTextAtSize(l, size) <= w);
+      if (fits || size <= 4) break;
+      size -= 0.5;
+    }
+    const dark = (bg[0] + bg[1] + bg[2]) / 3 > 128;
+    lines.forEach((l, i) => {
+      const [x, y] = point(box.x0, box.y0 + (i * 1.15 + 0.85) * size * SCALE);
+      target.drawText(l, { x, y, size, font, rotate: PDFLib.degrees(rotate),
+        color: dark ? PDFLib.rgb(0, 0, 0) : PDFLib.rgb(1, 1, 1) });
+    });
+  }
+}
+
+async function showPreview(bytes) {
+  const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+  for (let n = 1; n <= Math.min(pdf.numPages, 3); n++) {
+    const page = await pdf.getPage(n);
+    const view = page.getViewport({ scale: 1.5 });
+    const canvas = document.createElement("canvas");
+    canvas.width = view.width;
+    canvas.height = view.height;
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport: view }).promise;
+    $("preview").appendChild(canvas);
+  }
+}
+
+$("go").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) return alert("Please choose a PDF first.");
+  const [ocrLang, from] = $("lang").value.split("|");
+  const mode = $("mode").value;
+  $("go").disabled = true;
+  $("save").disabled = true;
+  $("preview").innerHTML = "";
+  $("bar").value = 0;
+  result = null;
+  cache.clear();
+  const scheduler = Tesseract.createScheduler();
+
+  try {
+    $("status").textContent = "Loading language (first time takes longer)...";
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+    const out = await PDFLib.PDFDocument.load(bytes.slice());
+    const font = await out.embedFont(PDFLib.StandardFonts.Helvetica);
+
+    const count = Math.min(2, pdf.numPages); // 2 pages at once
+    for (let i = 0; i < count; i++)
+      scheduler.addWorker(await Tesseract.createWorker(ocrLang));
+
+    let done = 0, failed = 0;
+    $("status").textContent = `Translating ${pdf.numPages} page(s)...`;
+    const numbers = Array.from({ length: pdf.numPages }, (_, i) => i + 1);
+    await pool(numbers, count, async n => {
+      const info = await readPage(pdf, n, scheduler, from, mode);
+      writePage(out.getPage(n - 1), info, font);
+      failed += info.failed;
+      $("bar").value = ++done / pdf.numPages;
+      $("status").textContent = `${done} of ${pdf.numPages} pages done`;
+    });
+
+    result = await out.save();
+    outName = file.name.replace(/\.pdf$/i, "") + "_English.pdf";
+    $("save").disabled = false;
+    $("status").textContent = failed
+      ? `Done, but ${failed} parts could not be translated.`
+      : "Done! Check the preview, then download.";
+    await showPreview(result);
+  } catch (e) {
+    $("status").textContent = "Error: " + (e.message || e);
+  } finally {
+    await scheduler.terminate();
+    $("go").disabled = false;
+  }
+};
+
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([result], { type: "application/pdf" }));
+  a.download = outName;
+  a.click();
+};
+</script>
+</body>
+</html>
